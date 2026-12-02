@@ -18,6 +18,12 @@ called Docker-Server-Files. The folder names, the unit names (`yaml-collector`, 
 - `gns3-template-api/` - the HTTP API that serves the GNS3 template list. In the appliance these are the services `template-gns3` and
   `collector-gns3`.
 
+Both APIs keep the parsed template file in memory and parse it again only when the collector has replaced it (it writes a
+temporary file and renames it, so inode, size and modification time change). Parsing the YAML on every request had cost
+~40-50 ms of CPU and let each service answer one request at a time (~22 and ~18 requests/s, whatever the number of clients);
+now a list answers in ~3-4 ms and ~250-400 requests/s (measured 2026-12-02). The cached list is shared between requests and
+must not be changed by an endpoint.
+
 ## Shared
 
 - `downloadserver/` - a file browser in front of the template store.

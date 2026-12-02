@@ -542,3 +542,88 @@ def test_an_empty_share_is_published_when_asked_for_and_on_a_first_run(
     )
     assert collector.main() == 0
     assert "templates: []" in out.read_text()
+
+
+def _counting_yaml_loads(monkeypatch, module):
+    calls = []
+    real = module.yaml.load
+
+    def counting(stream, Loader):  # PyYAML names it Loader
+        calls.append(Loader)
+        return real(stream, Loader=Loader)
+
+    monkeypatch.setattr(module.yaml, "load", counting)
+    return calls
+
+
+def _replace_atomically(path: Path, content: str) -> None:
+    """How the collectors publish a new list: write a temp file, then rename it over the old one."""
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(content)
+    tmp.replace(path)
+
+
+def test_the_template_list_is_parsed_once_and_again_only_after_the_collector_replaced_it(
+    monkeypatch, tmp_path
+):
+    # F57: parsing the YAML on every request made the service answer one request at a time (~22 requests/s)
+    data = tmp_path / "data"
+    _write_yaml(data / "templates.yml", _template("deb12"))
+    module = _load("yaml-api/app.py", monkeypatch, DATA_DIR=str(data))
+    calls = _counting_yaml_loads(monkeypatch, module)
+    client = TestClient(module.app)
+
+    for _ in range(5):
+        assert client.get("/api/templates").json()["count"] == 1
+    assert len(calls) == 1
+
+    _replace_atomically(
+        data / "templates.yml",
+        yaml.safe_dump(
+            {"version": 1, "templates": [_template("deb12"), _template("deb13")]}
+        ),
+    )
+    assert client.get("/api/templates").json()["count"] == 2
+    assert len(calls) == 2
+
+
+def test_the_gns3_template_list_is_parsed_once_and_again_only_after_the_collector_replaced_it(
+    monkeypatch, tmp_path
+):
+    data = tmp_path / "data"
+    data.mkdir()
+    one = {"servers": [{"name": "s1", "status": "ok", "templates": [{"name": "a"}]}]}
+    (data / "gns3_templates.yml").write_text(yaml.safe_dump(one))
+    module = _load("gns3-template-api/gns3_api_app.py", monkeypatch, DATA_DIR=str(data))
+    calls = _counting_yaml_loads(monkeypatch, module)
+    client = TestClient(module.app)
+
+    for _ in range(5):
+        assert client.get("/api/templates").json()["count"] == 1
+    assert len(calls) == 1
+
+    two = {
+        "servers": [
+            {"name": "s1", "status": "ok", "templates": [{"name": "a"}, {"name": "b"}]}
+        ]
+    }
+    _replace_atomically(data / "gns3_templates.yml", yaml.safe_dump(two))
+    assert client.get("/api/templates").json()["count"] == 2
+    assert len(calls) == 2
+
+
+def test_serving_from_the_cache_does_not_change_the_cached_list(monkeypatch, tmp_path):
+    # the parsed list is shared between requests: the GNS3 API adds its _server_* keys to copies only
+    data = tmp_path / "data"
+    data.mkdir()
+    (data / "gns3_templates.yml").write_text(
+        yaml.safe_dump(
+            {"servers": [{"name": "s1", "status": "ok", "templates": [{"name": "a"}]}]}
+        )
+    )
+    module = _load("gns3-template-api/gns3_api_app.py", monkeypatch, DATA_DIR=str(data))
+    client = TestClient(module.app)
+    client.get("/api/templates")
+    client.get("/api/templates?name=a")
+
+    assert module.load_data()["servers"][0]["templates"] == [{"name": "a"}]

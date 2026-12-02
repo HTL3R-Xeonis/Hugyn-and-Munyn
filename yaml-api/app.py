@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from difflib import SequenceMatcher
 from pathlib import Path
 
@@ -43,12 +44,39 @@ REQUEST_TIMEOUT = 15
 # ------------------------------------
 
 
+# ---------- Cache of the parsed file ----------
+# Parsing the YAML on every request cost ~40-50 ms of pure-Python CPU under the GIL, so the service answered one request
+# at a time: ~22 (template API) and ~18 (GNS3 template API) requests/s whatever the number of clients (finding F57,
+# measured 2026-12-02). The parsed content is kept and read again only when the file changes - the collector replaces it
+# atomically (write a temp file, rename), so its identity (inode, size, mtime) changes with every new list. The cached
+# object is shared between requests: callers must not change it (the endpoints only read it or copy entries first).
+_YAML_LOADER = getattr(
+    yaml, "CSafeLoader", yaml.SafeLoader
+)  # libyaml when present: ~10x faster on a reload
+_parsed_cache: dict = {"key": None, "value": None}
+_parsed_cache_lock = threading.Lock()
+
+
+def _parsed_file(path: Path):
+    stat = path.stat()
+    key = (str(path), stat.st_ino, stat.st_size, stat.st_mtime_ns)
+    with _parsed_cache_lock:
+        if _parsed_cache["key"] == key:
+            return _parsed_cache["value"]
+    with open(path, "r", encoding="utf-8") as f:
+        value = yaml.load(
+            f, Loader=_YAML_LOADER
+        )  # a SafeLoader (C or Python), never the full Loader
+    with _parsed_cache_lock:
+        _parsed_cache.update(key=key, value=value)
+    return value
+
+
 # ---------- Helpers: load & score templates ----------
 def load_templates() -> list[dict]:
     if not TEMPLATES_FILE.exists():
         raise HTTPException(500, f"templates.yml not found at {TEMPLATES_FILE}")
-    with open(TEMPLATES_FILE, "r", encoding="utf-8") as f:
-        data = yaml.safe_load(f)
+    data = _parsed_file(TEMPLATES_FILE)
     return data.get("templates", []) if isinstance(data, dict) else []
 
 
